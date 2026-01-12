@@ -10,6 +10,7 @@ N=$2
 K=$3
 UNROLL=$4
 NR=$5
+ISA=${6:-${ISA:-neon}}
 TOT_REPEAT=65536000000
 
 REPEAT=`expr $TOT_REPEAT / $M / $N / $K`
@@ -18,7 +19,6 @@ then
 	REPEAT=1000000000
 fi
 
-python3 python/make_c_file_asm.py $M $N $K $UNROLL $NR $REPEAT
-# python3 python/make_c_file_asm_sve.py $M $N $K $UNROLL $NR $REPEAT
-make -s
+python3 python/make_c_file_asm_isa.py --isa ${ISA} $M $N $K $UNROLL $NR $REPEAT
+make -s ISA=${ISA}
 ./benchmark_kernel

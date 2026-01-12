@@ -7,6 +7,7 @@ cd ${PROJECT_ROOT}
 
 UNROLL=8
 TOT_REPEAT=65536000000
+ISA=${ISA:-neon}
 
 for M in $(seq 1 1 128)
 do
@@ -19,9 +20,12 @@ do
 	fi
 	for NR in $(seq 3 1 5)
 	do
-		python3 python/make_c_file_asm.py $M $N $K $UNROLL $NR $REPEAT
-		# python3 python/make_c_file_asm_sve.py $M $N $K $UNROLL $NR $REPEAT
-		make -s
+		if [ "${ISA}" = "neon" ]; then
+			python3 python/make_c_file_asm.py $M $N $K $UNROLL $NR $REPEAT
+		else
+			python3 python/make_c_file_asm_isa.py --isa ${ISA} $M $N $K $UNROLL $NR $REPEAT
+		fi
+		make -s ISA=${ISA}
 		./benchmark_kernel
 	done
 done
