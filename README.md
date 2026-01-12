@@ -33,6 +33,13 @@ or
 bash ./small_gemm/scripts/run_single_case.sh {M} {N} {K} {UNROLL_K} {NR} {REPEATS}
 ```
 
+To generate kernels for different Arm ISAs:
+```bash
+# Generate & build an SME-mode kernel
+python3 small_gemm/python/make_c_file_asm_isa.py --isa sme {M} {N} {K} {UNROLL_K} {NR} {REPEATS}
+make -C small_gemm -s ISA=sme
+```
+
 **Test whole framework**
 ```bash
 nohup bash ./tvm_asm_kernel/scripts/model_tune/tune_resnet50.sh {ARCH(mac/linux/a64fx)} {THREADS} {TUNE_STEPS} &
