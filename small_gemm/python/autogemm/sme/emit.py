@@ -1,103 +1,160 @@
 """
 Emit C++ source for the generated SME micro-kernel.
 
-Implementation strategy (current):
-- Reuse the existing SVE micro-kernel body (Z/P registers).
-- Wrap the inline asm block with SMSTART/SMSTOP to enter/leave streaming mode,
-  making the generated kernel runnable as an "SME kernel".
+Implementation strategy:
+- Use SME streaming mode + ZA matrix accumulation.
+- Load A with SVE gather (row-stride), load B contiguously.
+- Accumulate with `fmopa` into `ZA`.
+- Move rows between `ZA` and `Z` registers with `mova`, then store.
 """
 
-from .codegen import CONST_UNROLL_LANE, DATA_BYTE, RBSA, SIMD_LANE, n_dim_func_asm
+from .codegen import DATA_BYTE
 
 
 def laf_asm_code(M, N, K, lda, ldb, ldc, UNROLL_K=8, NR_MAIN=4, with_bias=0):
-    assert UNROLL_K % (2 * CONST_UNROLL_LANE) == 0
-    assert UNROLL_K >= 4
-    assert NR_MAIN == 3 or NR_MAIN == 4 or NR_MAIN == 5
+    # UNROLL_K / NR_MAIN are accepted for CLI compatibility for now.
+    # This SME backend uses runtime VL (cntw) and loops to handle any M/N/K.
+    _ = (UNROLL_K, NR_MAIN)
 
-    (
-        NR_MAIN_LOOPS,
-        NR_REMAIN,
-        NR_REMAIN_LOOPS,
-        NR_MAIN_MR_MAIN,
-        NR_MAIN_MR_MAIN_LOOPS,
-        NR_MAIN_MR_REMAIN,
-        NR_MAIN_MR_REMAIN_LOOPS,
-        NR_REMAIN_MR_MAIN,
-        NR_REMAIN_MR_MAIN_LOOPS,
-        NR_REMAIN_MR_REMAIN,
-        NR_REMAIN_MR_REMAIN_LOOPS,
-    ) = RBSA(M, N, NR_MAIN)
-
-    code_str = ""
-    code_str += f"""
+    # NOTE:
+    # - p0: row predicate (M dimension within current block)
+    # - p1: col predicate (N dimension within current block)
+    # - ZA is used as the accumulator tile.
+    #
+    # A gather addressing (row-major, element offsets):
+    #   offs[i] = (m + i) * lda + k
+    #   ld1w zA.s, p0/z, [A, offs, lsl #2]
+    #
+    # B contiguous load:
+    #   ptr = B + (k * ldb + n) * 4
+    #   ld1w zB.s, p1/z, [ptr]
+    #
+    # Accumulate:
+    #   fmopa za0.s, p0/m, p1/m, zA.s, zB.s
+    #
+    # Store:
+    #   mova zTmp.s, p1/m, za0h.s[wRow, 0]
+    #   st1w zTmp.s, p1, [Cptr]
+    code_str = f"""
   asm volatile(
-    "smstart sm                              \\n"
-    "prfm    PLDL1KEEP, [%[A], #64]          \\n"
-    "prfm    PLDL1KEEP, [%[B], #64]          \\n"
-    "lsl\t   %[lda], %[lda], #2              \\n"
-    "lsl\t   %[ldb], %[ldb], #3              \\n"
-    "lsl\t   %[ldc], %[ldc], #2              \\n"
-    "mov     x21, %[A]                       \\n"
-    "mov     x24, %[C]                       \\n"
+    "smstart sm                                \\n"
+    "cntw    x20                               \\n"  // VL in 32-bit lanes
+
+    "mov     x21, #0                           \\n"  // m = 0
+  "1:                                          \\n"
+    "cmp     x21, #{M}                         \\n"
+    "b.ge    9f                                \\n"
+
+    "mov     x22, #0                           \\n"  // n = 0
+  "2:                                          \\n"
+    "cmp     x22, #{N}                         \\n"
+    "b.ge    8f                                \\n"
+
+    // remM = min(M - m, VL)
+    "mov     x10, #{M}                         \\n"
+    "sub     x10, x10, x21                     \\n"
+    "cmp     x10, x20                          \\n"
+    "csel    x24, x10, x20, lt                 \\n"  // remM
+
+    // remN = min(N - n, VL)
+    "mov     x11, #{N}                         \\n"
+    "sub     x11, x11, x22                     \\n"
+    "cmp     x11, x20                          \\n"
+    "csel    x25, x11, x20, lt                 \\n"  // remN
+
+    "whilelt p0.s, xzr, x24                    \\n"
+    "whilelt p1.s, xzr, x25                    \\n"
+
+    // Initialize accumulator tile ZA
+"""
+    if with_bias:
+        code_str += f"""
+    "mov     x26, #0                           \\n"  // r = 0
+  "3:                                          \\n"
+    "cmp     x26, x24                          \\n"
+    "b.ge    4f                                \\n"
+    "add     x12, x21, x26                     \\n"  // row = m + r
+    "madd    x13, x12, %x[ldc], x22            \\n"  // (row*ldc + n)
+    "add     x14, %x[C], x13, lsl #2           \\n"
+    "ld1w    z0.s, p1/z, [x14]                 \\n"
+    "mova    za0h.s[w26, 0], p1/m, z0.s        \\n"
+    "add     x26, x26, #1                      \\n"
+    "b       3b                                \\n"
+  "4:                                          \\n"
+"""
+    else:
+        code_str += """
+    "zero    za                                \\n"
 """
 
-    if NR_MAIN_LOOPS:
-        code_str += n_dim_func_asm(
-            min(N, SIMD_LANE * NR_MAIN * NR_MAIN_LOOPS),
-            K,
-            UNROLL_K,
-            NR_MAIN,
-            NR_MAIN_LOOPS,
-            NR_MAIN_MR_MAIN,
-            NR_MAIN_MR_MAIN_LOOPS,
-            NR_MAIN_MR_REMAIN,
-            NR_MAIN_MR_REMAIN_LOOPS,
-            with_bias,
-        )
-
-    if NR_REMAIN_LOOPS:
-        if NR_MAIN_LOOPS:
-            code_str += f"    \"mov     x21, %[A]                 \\n\"\n"
-            code_str += f"    \"add     %[B], %[B], #{NR_MAIN * SIMD_LANE * DATA_BYTE}                 \\n\"\n"
-            code_str += f"    \"add     %[C], %[C], #{NR_MAIN * SIMD_LANE * DATA_BYTE}                 \\n\"\n"
-            code_str += f"    \"mov     x24, %[C]                 \\n\"\n"
-        code_str += n_dim_func_asm(
-            N - SIMD_LANE * NR_MAIN * NR_MAIN_LOOPS,
-            K,
-            UNROLL_K,
-            NR_REMAIN,
-            NR_REMAIN_LOOPS,
-            NR_REMAIN_MR_MAIN,
-            NR_REMAIN_MR_MAIN_LOOPS,
-            NR_REMAIN_MR_REMAIN,
-            NR_REMAIN_MR_REMAIN_LOOPS,
-            with_bias,
-        )
-
     code_str += f"""
-    "smstop  sm                              \\n"
-    : [A]"=r"(A),
-      [B]"=r"(B),
-      [C]"=r"(C),
-      [lda]"=r"(lda),
-      [ldb]"=r"(ldb),
-      [ldc]"=r"(ldc)
-    : "0"(A),
-      "1"(B),
-      "2"(C),
-      "3"(lda),
-      "4"(ldb),
-      "5"(ldc)
-    : "cc", "memory" """
-    for i in range(6, 29):
-        if i == 18:
-            continue
-        code_str += f', "x{i}"'
-    code_str += "\n                      "
-    for i in range(32):
-        code_str += f', "z{i}"'
-    code_str += f"""
+    // k loop
+    "mov     x23, #0                           \\n"  // k = 0
+  "5:                                          \\n"
+    "cmp     x23, #{K}                         \\n"
+    "b.ge    6f                                \\n"
+
+    // z1 = lane_id (0..VL-1)
+    "index   z1.s, #0, #1                      \\n"
+    // z1 = (m + lane_id)
+    "add     z1.s, z1.s, w21                   \\n"
+    // z1 = (m + lane_id) * lda
+    "mul     z1.s, z1.s, %w[lda]               \\n"
+    // z1 = (m + lane_id) * lda + k
+    "add     z1.s, z1.s, w23                   \\n"
+    // z2 = A[m: , k] (gather)
+    "ld1w    z2.s, p0/z, [%x[A], z1.s, lsl #2] \\n"
+
+    // x15 = k * ldb + n
+    "madd    x15, x23, %x[ldb], x22            \\n"
+    "add     x15, %x[B], x15, lsl #2           \\n"
+    // z3 = B[k, n:]
+    "ld1w    z3.s, p1/z, [x15]                 \\n"
+
+    // ZA += A_col outer B_row
+    "fmopa   za0.s, p0/m, p1/m, z2.s, z3.s     \\n"
+
+    "add     x23, x23, #1                      \\n"
+    "b       5b                                \\n"
+  "6:                                          \\n"
+
+    // Store ZA -> C
+    "mov     x26, #0                           \\n"  // r = 0
+  "7:                                          \\n"
+    "cmp     x26, x24                          \\n"
+    "b.ge    7f_end                            \\n"
+    "add     x12, x21, x26                     \\n"  // row = m + r
+    "madd    x13, x12, %x[ldc], x22            \\n"  // (row*ldc + n)
+    "add     x14, %x[C], x13, lsl #2           \\n"
+    "mova    z0.s, p1/m, za0h.s[w26, 0]        \\n"
+    "st1w    z0.s, p1, [x14]                   \\n"
+    "add     x26, x26, #1                      \\n"
+    "b       7b                                \\n"
+  "7f_end:                                     \\n"
+
+    // n += VL
+    "add     x22, x22, x20                     \\n"
+    "b       2b                                \\n"
+
+  "8:                                          \\n"
+    // m += VL
+    "add     x21, x21, x20                     \\n"
+    "b       1b                                \\n"
+
+  "9:                                          \\n"
+    "smstop  sm                                \\n"
+    :
+    : [A]"r"(A),
+      [B]"r"(B),
+      [C]"r"(C),
+      [lda]"r"(lda),
+      [ldb]"r"(ldb),
+      [ldc]"r"(ldc)
+    : "cc", "memory",
+      "x10", "x11", "x12", "x13", "x14", "x15",
+      "x20", "x21", "x22", "x23", "x24", "x25", "x26",
+      "z0", "z1", "z2", "z3",
+      "za"
   );
 """
     return code_str
